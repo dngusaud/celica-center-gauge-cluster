@@ -150,7 +150,7 @@ void sd_setup() {
     if (logFile.size() == 0) {
 
         logFile.println(
-            "timestamp_ms,adc1_mV,adc2_mV,adc3_mV,adc4_mV"
+            "time_ms,adc1_mV,adc2_mV,adc3_mV,adc4_mV"
         );
 
         logFile.flush();

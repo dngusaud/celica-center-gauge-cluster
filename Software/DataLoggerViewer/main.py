@@ -31,6 +31,9 @@ class DataLoggerViewer:
         self.root.title("ESP32 Data Logger Viewer")
         self.root.geometry("1100x700")
 
+        # Handle window close button
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
         self.df = None
         self.channel_vars = {}
         self.current_filename = None
@@ -60,10 +63,10 @@ class DataLoggerViewer:
         )
 
         file_menu.add_separator()
-
+            
         file_menu.add_command(
             label="Exit",
-            command=self.root.quit
+            command=self.on_close
         )
 
         menubar.add_cascade(
@@ -231,6 +234,12 @@ class DataLoggerViewer:
                     df[col] = pd.to_numeric(
                         df[col],
                         errors="coerce"
+                    )
+
+                    # Remove infinite values
+                    df[col] = df[col].replace(
+                        [float("inf"), float("-inf")],
+                        float("nan")
                     )
 
             self.df = df
@@ -411,6 +420,8 @@ class DataLoggerViewer:
 
         style = self.plot_style.get()
 
+        plotted_channels = 0
+
         # Plot selected channels
         for index, (channel, var) in enumerate(
             self.channel_vars.items()
@@ -419,14 +430,29 @@ class DataLoggerViewer:
             if not var.get():
                 continue
 
+            # Get channel data
             x = self.df["time_ms"]
             y = self.df[channel]
 
-            # Fixed colour based on channel index
+            # Convert to numeric and handle invalid values
+            x = pd.to_numeric(x, errors="coerce")
+            y = pd.to_numeric(y, errors="coerce")
+
+            # Fixed channel colour
             color = self.CHANNEL_COLORS[
                 index % len(self.CHANNEL_COLORS)
             ]
 
+            # Skip channels without valid samples
+            valid = x.notna() & y.notna()
+
+            x = x[valid]
+            y = y[valid]
+
+            if len(x) == 0:
+                continue
+
+            # Lines
             if style == "lines":
 
                 self.ax.plot(
@@ -437,6 +463,7 @@ class DataLoggerViewer:
                     linewidth=1
                 )
 
+            # Raw points
             elif style == "points":
 
                 self.ax.scatter(
@@ -447,6 +474,7 @@ class DataLoggerViewer:
                     s=8
                 )
 
+            # Lines + points
             elif style == "both":
 
                 self.ax.plot(
@@ -459,6 +487,8 @@ class DataLoggerViewer:
                     markersize=3
                 )
 
+            plotted_channels += 1
+
         # Axis settings
         self.ax.set_title("Data Logger")
         self.ax.set_xlabel("Time (ms)")
@@ -466,26 +496,30 @@ class DataLoggerViewer:
 
         self.ax.grid(True)
 
-        if any(
-            var.get()
-            for var in self.channel_vars.values()
-        ):
-
+        if plotted_channels > 0:
             self.ax.legend()
 
         self.fig.tight_layout()
-
         self.canvas.draw_idle()
 
+    def on_close(self):
 
+        try:
+            plt.close(self.fig)
+        except Exception:
+            pass
+
+        self.root.quit()
+        self.root.destroy()
 # =============================================================
 # MAIN
 # =============================================================
 
-if __name__ == "__main__":
-
+def main():
     root = tk.Tk()
-
     app = DataLoggerViewer(root)
-
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
