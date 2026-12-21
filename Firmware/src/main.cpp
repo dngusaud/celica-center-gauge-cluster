@@ -53,15 +53,24 @@ const uint16_t ADC_FREQUENCY[ADC_CHANNELS] = {
 hw_timer_t *loggerTimer = NULL;
 
 // ---- Sampling event queue --------------------------------------------
-
 struct SampleEvent {
-    uint32_t timestamp;
+    uint32_t timestamp;  // Scheduled timer timestamp (ms)
+    uint8_t mask;        // ADC channels due for sampling
+};
+
+struct SampleRecord {
+    uint32_t timestamp;  // Actual acquisition timestamp (ms)
+    uint16_t values[ADC_CHANNELS];
     uint8_t mask;
 };
 
-QueueHandle_t sampleQueue = NULL;
+QueueHandle_t sampleQueue = NULL;   // Timer -> acquisition
+QueueHandle_t storageQueue = NULL;  // Acquisition -> storage
 
 uint16_t sampleInterval[ADC_CHANNELS];
+
+uint32_t droppedStorageRecords = 0;
+
 
 // ---- Conversion -------------------------------------------------------
 
@@ -160,35 +169,118 @@ void sd_setup() {
 }
 
 // ---- Logger setup -----------------------------------------------------
-
 void logger_setup() {
-
     analogReadResolution(ADC_RESOLUTION);
 
-    // Calculate sampling intervals
     for (int i = 0; i < ADC_CHANNELS; i++) {
-
         if (ADC_FREQUENCY[i] == 0 ||
             TIMER_FREQUENCY_HZ % ADC_FREQUENCY[i] != 0) {
-
-            Serial.println("Invalid ADC sampling frequency!");
-            while (true) delay(1000);
+            Serial.println("Invalid ADC frequency configuration!");
+            return;
         }
 
         sampleInterval[i] =
             TIMER_FREQUENCY_HZ / ADC_FREQUENCY[i];
     }
 
-    // Create sampling event queue
-    sampleQueue = xQueueCreate(2048, sizeof(SampleEvent));
+    // Timer events waiting for ADC acquisition
+    sampleQueue = xQueueCreate(256, sizeof(SampleEvent));
 
-    if (sampleQueue == NULL) {
-        Serial.println("Failed to create sample queue!");
-        while (true) delay(1000);
+    // Completed readings waiting for SD storage
+    storageQueue = xQueueCreate(2048, sizeof(SampleRecord));
+
+    if (sampleQueue == NULL || storageQueue == NULL) {
+        Serial.println("Failed to create logger queues!");
+        return;
     }
 
-    Serial.println("Logger ready");
+    Serial.println("Logger queues initialised.");
 }
+
+
+void acquisition_task(void *parameter) {
+    SampleEvent event;
+
+    while (true) {
+        if (xQueueReceive(sampleQueue, &event, portMAX_DELAY) == pdTRUE) {
+
+            SampleRecord record = {};
+            record.mask = event.mask;
+
+            // Read only the channels scheduled for this event
+            for (int i = 0; i < ADC_CHANNELS; i++) {
+                if (event.mask & (1 << i)) {
+                    uint16_t rawValue = analogRead(ADC_PINS[i]);
+
+                    record.values[i] = adc_to_mV(rawValue);
+                }
+            }
+
+            // Timestamp when the ADC acquisition completed
+            record.timestamp = millis();
+
+            // Pass completed readings to storage task
+            if (xQueueSend(storageQueue, &record, 0) != pdTRUE) {
+                droppedStorageRecords++;
+            }
+        }
+    }
+}
+
+
+
+void storage_task(void *parameter) {
+    SampleRecord record;
+
+    uint32_t lastFlushTime = millis();
+    bool dirty = false;
+
+    while (true) {
+
+        if (xQueueReceive(storageQueue, &record,
+                          pdMS_TO_TICKS(10)) == pdTRUE) {
+
+            char fields[ADC_CHANNELS][12];
+
+            for (int i = 0; i < ADC_CHANNELS; i++) {
+                if (record.mask & (1 << i)) {
+                    snprintf(fields[i], sizeof(fields[i]),
+                             "%u", record.values[i]);
+                } else {
+                    fields[i][0] = '\0';
+                }
+            }
+
+            logFile.printf("%lu,%s,%s,%s,%s\n",
+                           (unsigned long)record.timestamp,
+                           fields[0],
+                           fields[1],
+                           fields[2],
+                           fields[3]);
+
+            dirty = true;
+        }
+
+        uint32_t now = millis();
+
+        bool queueEmpty =
+            uxQueueMessagesWaiting(storageQueue) == 0;
+
+        bool flushDue =
+            now - lastFlushTime >= FLUSH_INTERVAL_MS;
+
+        // Flush periodically, or when logging stops and
+        // all completed records have been written.
+        if (dirty && (flushDue || (!loggingEnabled && queueEmpty))) {
+            logFile.flush();
+
+            dirty = false;
+            lastFlushTime = now;
+        }
+    }
+}
+
+
 
 // ---- Timer interrupt --------------------------------------------------
 
@@ -339,25 +431,45 @@ void logger_task(void *parameter) {
 
 // ---- Logger start -----------------------------------------------------
 
-void logger_start() {
 
-    BaseType_t result = xTaskCreatePinnedToCore(
-        logger_task,
-        "ADC Logger",
-        4096,
+void logger_start() {
+    if (sampleQueue == NULL || storageQueue == NULL) {
+        Serial.println("Logger queues unavailable. Logger not started.");
+        return;
+    }
+
+    // Storage task: lower priority
+    xTaskCreatePinnedToCore(
+        storage_task,
+        "StorageTask",
+        8192,
         NULL,
-        2,
+        1,
         NULL,
         1
     );
 
-    if (result != pdPASS) {
-        Serial.println("Logger task creation failed!");
-        while (true) delay(1000);
-    }
+    // Acquisition task: higher priority
+    xTaskCreatePinnedToCore(
+        acquisition_task,
+        "AcquisitionTask",
+        4096,
+        NULL,
+        3,
+        NULL,
+        1
+    );
 
-    logger_timer_start();
+    // Start hardware timer only after tasks are created
+    loggerTimer = timerBegin(0, 80, true);
+
+    timerAttachInterrupt(loggerTimer, &logger_timer_isr, true);
+    timerAlarmWrite(loggerTimer, TIMER_INTERVAL_US, true);
+    timerAlarmEnable(loggerTimer);
+
+    Serial.println("Logger started.");
 }
+
 
 // ---- Arduino setup ----------------------------------------------------
 
